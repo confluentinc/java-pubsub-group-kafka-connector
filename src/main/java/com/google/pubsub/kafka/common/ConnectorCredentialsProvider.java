@@ -40,8 +40,9 @@ public class ConnectorCredentialsProvider implements CredentialsProvider {
     // If both the `GCP_SA_CREDENTIALS_*` and `GCP_CREDENTIALS_FILE_*` properties are set,
     // give preference to the `GCP_SA_CREDENTIALS_*` variants.
     String credentialsSAPath =
-        config.get(ConnectorUtils.GCP_SA_CREDENTIALS_FILE_PATH_CONFIG).toString();
-    String credentialsSAJson = config.get(ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG).toString();
+        ConnectorUtils.settingText(config.get(ConnectorUtils.GCP_SA_CREDENTIALS_FILE_PATH_CONFIG));
+    String credentialsSAJson =
+        ConnectorUtils.settingText(config.get(ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG));
 
     if (!credentialsSAPath.isEmpty()) {
       return ConnectorCredentialsProvider.getServiceAccountFromFile(credentialsSAPath);
@@ -49,8 +50,10 @@ public class ConnectorCredentialsProvider implements CredentialsProvider {
       return ConnectorCredentialsProvider.getServiceAccountFromJson(credentialsSAJson);
     }
 
-    String credentialsPath = config.get(ConnectorUtils.GCP_CREDENTIALS_FILE_PATH_CONFIG).toString();
-    String credentialsJson = config.get(ConnectorUtils.GCP_CREDENTIALS_JSON_CONFIG).toString();
+    String credentialsPath =
+        ConnectorUtils.settingText(config.get(ConnectorUtils.GCP_CREDENTIALS_FILE_PATH_CONFIG));
+    String credentialsJson =
+        ConnectorUtils.settingText(config.get(ConnectorUtils.GCP_CREDENTIALS_JSON_CONFIG));
     if (!credentialsPath.isEmpty()) {
       if (!credentialsJson.isEmpty()) {
         throw new IllegalArgumentException(

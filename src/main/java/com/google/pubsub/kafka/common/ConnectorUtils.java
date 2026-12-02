@@ -26,6 +26,7 @@ import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigException;
+import org.apache.kafka.common.config.types.Password;
 
 /** Utility methods and constants that are repeated across one or more classes. */
 public final class ConnectorUtils {
@@ -172,5 +173,16 @@ public final class ConnectorUtils {
     }
 
     return cpsEndpoint;
+  }
+
+  /**
+   * Returns the text of a parsed setting, or "" when it has no value. A {@link Password} is read
+   * through {@link Password#value()}, because its toString() hides the value.
+   */
+  public static String settingText(Object value) {
+    if (value == null) {
+      return "";
+    }
+    return value instanceof Password ? ((Password) value).value() : value.toString();
   }
 }
