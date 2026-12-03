@@ -81,10 +81,13 @@ public class ConnectorCredentialsProvider implements CredentialsProvider {
   public static ConnectorCredentialsProvider getServiceAccountFromJson(String credentialsSAJson) {
     return new ConnectorCredentialsProvider(
         () ->
-            ServiceAccountCredentials.fromStream(
-                    new ByteArrayInputStream(credentialsSAJson.getBytes()))
-                .createWithUseJwtAccessWithScope(true)
-                .createScoped(GCP_SCOPE));
+            readKey(
+                ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG,
+                () ->
+                    ServiceAccountCredentials.fromStream(
+                            new ByteArrayInputStream(credentialsSAJson.getBytes()))
+                        .createWithUseJwtAccessWithScope(true)
+                        .createScoped(GCP_SCOPE)));
   }
 
   /**
@@ -113,8 +116,28 @@ public class ConnectorCredentialsProvider implements CredentialsProvider {
   public static ConnectorCredentialsProvider fromJson(String credentialsJson) {
     return new ConnectorCredentialsProvider(
         () ->
-            GoogleCredentials.fromStream(new ByteArrayInputStream(credentialsJson.getBytes()))
-                .createScoped(GCP_SCOPE));
+            readKey(
+                ConnectorUtils.GCP_CREDENTIALS_JSON_CONFIG,
+                () ->
+                    GoogleCredentials.fromStream(
+                            new ByteArrayInputStream(credentialsJson.getBytes()))
+                        .createScoped(GCP_SCOPE)));
+  }
+
+  private interface KeyReader {
+    GoogleCredentials read() throws IOException;
+  }
+
+  /**
+   * Reads a key given as JSON. The parser's error can quote part of the key, so it is replaced, with
+   * its cause, by one that names only the setting, as the connector's validation does.
+   */
+  private static GoogleCredentials readKey(String setting, KeyReader reader) throws IOException {
+    try {
+      return reader.read();
+    } catch (IOException | RuntimeException e) {
+      throw new IOException("Could not read a valid Google Cloud key from " + setting + ".");
+    }
   }
 
   public static ConnectorCredentialsProvider fromDefault() {

@@ -15,8 +15,10 @@
  */
 package com.google.pubsub.kafka.sink;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -41,6 +43,8 @@ import com.google.cloud.pubsub.v1.Publisher;
 import com.google.protobuf.ByteString;
 import com.google.pubsub.kafka.common.ConnectorUtils;
 import com.google.pubsub.v1.PubsubMessage;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1498,6 +1502,54 @@ public class CloudPubSubSinkTaskTest {
                 "Failed to publish the record at topic brown, partition 0, offset 7 to "
                     + "projects/quick/topics/the: it cannot be made into a valid Pub/Sub message: "
                     + "Invalid Java object for schema with type STRING"));
+  }
+
+  /**
+   * Tests that a conversion error other than a DataException is named by its class, without its
+   * message, which can quote the record.
+   */
+  @Test
+  public void testConversionErrorOmitsExceptionMessage() {
+    task.start(props);
+    // The first call is the record's trace log; the second is the conversion.
+    Object value =
+        new Object() {
+          private int calls;
+
+          @Override
+          public String toString() {
+            if (++calls > 1) {
+              throw new IllegalStateException("secret-value");
+            }
+            return "value";
+          }
+        };
+    SinkRecord record = new SinkRecord(KAFKA_TOPIC, 0, null, null, null, value, 7);
+    DataException e =
+        assertThrows(DataException.class, () -> task.put(Collections.singletonList(record)));
+    assertTrue(
+        e.getMessage()
+            .endsWith(
+                "it cannot be made into a valid Pub/Sub message: "
+                    + IllegalStateException.class.getName()));
+    // The worker logs the whole stack trace, causes included.
+    StringWriter trace = new StringWriter();
+    e.printStackTrace(new PrintWriter(trace));
+    assertFalse(trace.toString().contains("secret-value"));
+    assertTrue(trace.toString().contains(IllegalStateException.class.getName()));
+  }
+
+  /** Tests that the stand-in for an exception keeps its stack trace and causes, without messages. */
+  @Test
+  public void testWithoutMessagesKeepsStackTraceAndCauses() {
+    IllegalArgumentException cause = new IllegalArgumentException("secret-cause");
+    IllegalStateException error = new IllegalStateException("secret-value", cause);
+    RuntimeException copy = CloudPubSubSinkTask.withoutMessages(error);
+    assertEquals(IllegalStateException.class.getName(), copy.getMessage());
+    assertArrayEquals(error.getStackTrace(), copy.getStackTrace());
+    assertEquals(IllegalArgumentException.class.getName(), copy.getCause().getMessage());
+    assertArrayEquals(cause.getStackTrace(), copy.getCause().getStackTrace());
+    assertNull(copy.getCause().getCause());
   }
 
   /** Tests that with behavior.on.error=ignore, a record that cannot be converted is skipped. */
