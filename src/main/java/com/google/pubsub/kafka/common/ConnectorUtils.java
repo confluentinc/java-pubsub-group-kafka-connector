@@ -26,6 +26,7 @@ import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigException;
+import org.apache.kafka.common.config.types.Password;
 
 /** Utility methods and constants that are repeated across one or more classes. */
 public final class ConnectorUtils {
@@ -46,6 +47,8 @@ public final class ConnectorUtils {
   public static final String GCP_CREDENTIALS_JSON_CONFIG = "gcp.credentials.json";
   public static final String GCP_SA_CREDENTIALS_FILE_PATH_CONFIG = "gcp.sa.credentials.file.path";
   public static final String GCP_SA_CREDENTIALS_JSON_CONFIG = "gcp.sa.credentials.json";
+  public static final String GCP_CREDENTIALS_PROVIDER_CLASS_CONFIG =
+      "gcp.credentials.provider.class";
   public static final String KAFKA_MESSAGE_CPS_BODY_FIELD = "message";
   public static final String KAFKA_TOPIC_ATTRIBUTE = "kafka.topic";
   public static final String KAFKA_PARTITION_ATTRIBUTE = "kafka.partition";
@@ -172,5 +175,16 @@ public final class ConnectorUtils {
     }
 
     return cpsEndpoint;
+  }
+
+  /**
+   * Returns the text of a parsed setting, or "" when it has no value. A {@link Password} is read
+   * through {@link Password#value()}, because its toString() hides the value.
+   */
+  public static String settingText(Object value) {
+    if (value == null) {
+      return "";
+    }
+    return value instanceof Password ? ((Password) value).value() : value.toString();
   }
 }
