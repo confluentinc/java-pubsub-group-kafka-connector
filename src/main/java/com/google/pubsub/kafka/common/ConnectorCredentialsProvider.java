@@ -40,8 +40,9 @@ public class ConnectorCredentialsProvider implements CredentialsProvider {
     // If both the `GCP_SA_CREDENTIALS_*` and `GCP_CREDENTIALS_FILE_*` properties are set,
     // give preference to the `GCP_SA_CREDENTIALS_*` variants.
     String credentialsSAPath =
-        config.get(ConnectorUtils.GCP_SA_CREDENTIALS_FILE_PATH_CONFIG).toString();
-    String credentialsSAJson = config.get(ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG).toString();
+        ConnectorUtils.settingText(config.get(ConnectorUtils.GCP_SA_CREDENTIALS_FILE_PATH_CONFIG));
+    String credentialsSAJson =
+        ConnectorUtils.settingText(config.get(ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG));
 
     if (!credentialsSAPath.isEmpty()) {
       return ConnectorCredentialsProvider.getServiceAccountFromFile(credentialsSAPath);
@@ -49,8 +50,10 @@ public class ConnectorCredentialsProvider implements CredentialsProvider {
       return ConnectorCredentialsProvider.getServiceAccountFromJson(credentialsSAJson);
     }
 
-    String credentialsPath = config.get(ConnectorUtils.GCP_CREDENTIALS_FILE_PATH_CONFIG).toString();
-    String credentialsJson = config.get(ConnectorUtils.GCP_CREDENTIALS_JSON_CONFIG).toString();
+    String credentialsPath =
+        ConnectorUtils.settingText(config.get(ConnectorUtils.GCP_CREDENTIALS_FILE_PATH_CONFIG));
+    String credentialsJson =
+        ConnectorUtils.settingText(config.get(ConnectorUtils.GCP_CREDENTIALS_JSON_CONFIG));
     if (!credentialsPath.isEmpty()) {
       if (!credentialsJson.isEmpty()) {
         throw new IllegalArgumentException(
@@ -78,10 +81,13 @@ public class ConnectorCredentialsProvider implements CredentialsProvider {
   public static ConnectorCredentialsProvider getServiceAccountFromJson(String credentialsSAJson) {
     return new ConnectorCredentialsProvider(
         () ->
-            ServiceAccountCredentials.fromStream(
-                    new ByteArrayInputStream(credentialsSAJson.getBytes()))
-                .createWithUseJwtAccessWithScope(true)
-                .createScoped(GCP_SCOPE));
+            readKey(
+                ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG,
+                () ->
+                    ServiceAccountCredentials.fromStream(
+                            new ByteArrayInputStream(credentialsSAJson.getBytes()))
+                        .createWithUseJwtAccessWithScope(true)
+                        .createScoped(GCP_SCOPE)));
   }
 
   /**
@@ -110,8 +116,28 @@ public class ConnectorCredentialsProvider implements CredentialsProvider {
   public static ConnectorCredentialsProvider fromJson(String credentialsJson) {
     return new ConnectorCredentialsProvider(
         () ->
-            GoogleCredentials.fromStream(new ByteArrayInputStream(credentialsJson.getBytes()))
-                .createScoped(GCP_SCOPE));
+            readKey(
+                ConnectorUtils.GCP_CREDENTIALS_JSON_CONFIG,
+                () ->
+                    GoogleCredentials.fromStream(
+                            new ByteArrayInputStream(credentialsJson.getBytes()))
+                        .createScoped(GCP_SCOPE)));
+  }
+
+  private interface KeyReader {
+    GoogleCredentials read() throws IOException;
+  }
+
+  /**
+   * Reads a key given as JSON. The parser's error can quote part of the key, so it is replaced, with
+   * its cause, by one that names only the setting, as the connector's validation does.
+   */
+  private static GoogleCredentials readKey(String setting, KeyReader reader) throws IOException {
+    try {
+      return reader.read();
+    } catch (IOException | RuntimeException e) {
+      throw new IOException("Could not read a valid Google Cloud key from " + setting + ".");
+    }
   }
 
   public static ConnectorCredentialsProvider fromDefault() {
