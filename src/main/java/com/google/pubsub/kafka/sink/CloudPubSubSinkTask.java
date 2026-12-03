@@ -245,10 +245,19 @@ public class CloudPubSubSinkTask extends SinkTask {
       try {
         message = buildMessage(record);
       } catch (RuntimeException e) {
-        // A DataException explains itself; for anything else the exception class says what broke.
-        String reason = e instanceof DataException ? e.getMessage() : e.toString();
+        // A DataException explains itself, without record data. Any other exception's message can
+        // quote the record, so it is logged only at DEBUG, and the error carries a stand-in that
+        // names the exception class and keeps the stack trace.
+        String reason = e.getMessage();
+        RuntimeException cause = e;
+        if (!(e instanceof DataException)) {
+          log.debug("Could not convert " + describe(record) + ".", e);
+          reason = e.getClass().getName();
+          cause = withoutMessages(e);
+        }
         // The worker waits for dead letter queue writes made during put() before it commits.
-        handleFailedRecord(record, "it cannot be made into a valid Pub/Sub message: " + reason, e);
+        handleFailedRecord(
+            record, "it cannot be made into a valid Pub/Sub message: " + reason, cause);
         continue;
       }
       if (message == null) {
@@ -257,6 +266,22 @@ public class CloudPubSubSinkTask extends SinkTask {
       }
       publishMessage(record, message);
     }
+  }
+
+  /**
+   * Returns a copy of an exception and its causes in which each message is the class name of the
+   * original. The stack traces are kept, so the copy still shows where the error happened.
+   */
+  @VisibleForTesting
+  static RuntimeException withoutMessages(Throwable error) {
+    RuntimeException copy =
+        new RuntimeException(
+            error.getClass().getName(),
+            error.getCause() == null || error.getCause() == error
+                ? null
+                : withoutMessages(error.getCause()));
+    copy.setStackTrace(error.getStackTrace());
+    return copy;
   }
 
   /** Builds the message for a record, or returns null if the record has nothing to publish. */
