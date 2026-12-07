@@ -21,6 +21,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -28,6 +29,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.api.core.ApiFuture;
+import com.google.api.core.ApiFutures;
+import com.google.api.core.SettableApiFuture;
+import com.google.api.gax.rpc.ApiException;
+import com.google.api.gax.rpc.StatusCode;
 import com.google.cloud.pubsub.v1.Publisher;
 import com.google.protobuf.ByteString;
 import com.google.pubsub.kafka.common.ConnectorUtils;
@@ -52,7 +57,9 @@ import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.data.Timestamp;
+import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.errors.DataException;
+import org.apache.kafka.connect.header.ConnectHeaders;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.junit.Before;
 import org.junit.Test;
@@ -422,7 +429,7 @@ public class CloudPubSubSinkTaskTest {
     task.put(records);
     task.flush(partitionOffsets);
     verify(publisher, times(2)).publish(any(PubsubMessage.class));
-    verify(goodFuture, times(2)).addListener(any(Runnable.class), any(Executor.class));
+    verify(goodFuture, times(2)).get();
   }
 
   /**
@@ -440,7 +447,7 @@ public class CloudPubSubSinkTaskTest {
     task.put(records);
     task.flush(partitionOffsets);
     verify(publisher, times(1)).publish(any(PubsubMessage.class));
-    verify(badFuture, times(1)).addListener(any(Runnable.class), any(Executor.class));
+    verify(badFuture, atLeast(1)).get();
   }
 
   /**
@@ -649,9 +656,8 @@ public class CloudPubSubSinkTaskTest {
   }
 
   /**
-   * Tests that if a Future that is being processed in flush() failed with an exception and then a
-   * second Future is processed successfully in a subsequent flush, then the subsequent flush
-   * succeeds.
+   * Tests that once a publish fails in flush(), the task keeps failing: later calls to put() and
+   * flush() throw the same error instead of the worker rewinding and publishing the records again.
    */
   @Test
   public void testFlushExceptionThenNoExceptionCase() throws Exception {
@@ -663,21 +669,14 @@ public class CloudPubSubSinkTaskTest {
     when(badFuture.isDone()).thenReturn(false);
     ApiFuture<String> goodFuture = getSuccessfulPublishFuture();
     when(goodFuture.isDone()).thenReturn(false);
-    when(publisher.publish(any(PubsubMessage.class)))
-        .thenReturn(badFuture)
-        .thenReturn(badFuture)
-        .thenReturn(goodFuture);
+    when(publisher.publish(any(PubsubMessage.class))).thenReturn(badFuture).thenReturn(goodFuture);
     task.put(records);
-    try {
-      task.flush(partitionOffsets);
-    } catch (RuntimeException e) {
-    }
-    records = getSampleRecords();
-    task.put(records);
-    task.flush(partitionOffsets);
-    verify(publisher, times(4)).publish(any(PubsubMessage.class));
-    verify(badFuture, times(2)).addListener(any(Runnable.class), any(Executor.class));
-    verify(goodFuture, times(2)).addListener(any(Runnable.class), any(Executor.class));
+    ConnectException first =
+        assertThrows(ConnectException.class, () -> task.flush(partitionOffsets));
+    List<SinkRecord> moreRecords = getSampleRecords();
+    assertEquals(first, assertThrows(ConnectException.class, () -> task.put(moreRecords)));
+    assertEquals(first, assertThrows(ConnectException.class, () -> task.flush(partitionOffsets)));
+    verify(publisher, times(2)).publish(any(PubsubMessage.class));
   }
 
   @Test
@@ -1310,5 +1309,129 @@ public class CloudPubSubSinkTaskTest {
   /** Returns the message the task publishes for a record with this value and no key. */
   private static PubsubMessage message(String value) {
     return PubsubMessage.newBuilder().setData(ByteString.copyFromUtf8(value)).build();
+  }
+
+  /**
+   * Tests that a failed publish fails the task, names the record only by where it came from, and
+   * keeps failing the task, whatever the error.
+   */
+  @Test
+  public void testFailedPublishFailsTask() {
+    Throwable[] errors = {
+      apiError(StatusCode.Code.INVALID_ARGUMENT, false),
+      apiError(StatusCode.Code.UNAVAILABLE, true),
+      apiError(StatusCode.Code.PERMISSION_DENIED, false),
+      new Exception("unexpected")
+    };
+    for (Throwable error : errors) {
+      setup();
+      task.start(props);
+      when(publisher.publish(any(PubsubMessage.class))).thenReturn(failed(error));
+      task.put(Collections.singletonList(record(0, 1, null, "secret")));
+      ConnectException e = assertThrows(ConnectException.class, () -> task.flush(partitions(0)));
+      assertTrue(e.getMessage(), e.getMessage().contains("topic " + KAFKA_TOPIC + ", partition 0"));
+      assertTrue(e.getMessage(), e.getMessage().contains("offset 1"));
+      assertFalse(e.getMessage(), e.getMessage().contains("secret"));
+      assertEquals(error, e.getCause());
+      assertThrows(
+          ConnectException.class,
+          () -> task.put(Collections.singletonList(record(0, 2, null, "b"))));
+    }
+  }
+
+  /** Tests that close() forgets the publishes of the closed partitions. */
+  @Test
+  public void testCloseDropsPendingPublishes() {
+    task.start(props);
+    when(publisher.publish(any(PubsubMessage.class)))
+        .thenReturn(failed(apiError(StatusCode.Code.PERMISSION_DENIED, false)));
+    task.put(Collections.singletonList(record(0, 1, null, "a")));
+    task.close(Collections.singletonList(new TopicPartition(KAFKA_TOPIC, 0)));
+    assertEquals(0, task.pendingPublishCount());
+    task.flush(partitions(0));
+  }
+
+  /** Tests that flush() leaves the publishes of partitions it was not asked about for later. */
+  @Test
+  public void testFlushOnlyHandlesGivenPartitions() {
+    task.start(props);
+    when(publisher.publish(message("a"))).thenReturn(published());
+    when(publisher.publish(message("b")))
+        .thenReturn(failed(apiError(StatusCode.Code.PERMISSION_DENIED, false)));
+    task.put(Arrays.asList(record(0, 1, null, "a"), record(1, 1, null, "b")));
+    task.flush(partitions(0));
+    assertThrows(ConnectException.class, () -> task.flush(partitions(1)));
+  }
+
+  /**
+   * Tests that flush() waits for a record whose topic an SMT renamed, because the worker commits
+   * its offset under the topic it was consumed from.
+   */
+  @Test
+  public void testFlushWaitsForRecordFromRenamedTopic() {
+    task.start(props);
+    SinkRecord renamed =
+        new SinkRecord(
+            "renamed",
+            0,
+            null,
+            null,
+            STRING_SCHEMA,
+            "a",
+            5,
+            null,
+            TimestampType.NO_TIMESTAMP_TYPE,
+            new ConnectHeaders(),
+            KAFKA_TOPIC,
+            0,
+            5);
+    when(publisher.publish(any(PubsubMessage.class)))
+        .thenReturn(failed(apiError(StatusCode.Code.PERMISSION_DENIED, false)));
+    task.put(Collections.singletonList(renamed));
+    assertThrows(ConnectException.class, () -> task.flush(partitions(0)));
+  }
+
+  /** Tests that put() forgets publishes that already succeeded, so their records can be freed. */
+  @Test
+  public void testPutForgetsSucceededPublishes() {
+    task.start(props);
+    when(publisher.publish(message("a"))).thenReturn(published());
+    when(publisher.publish(message("b"))).thenReturn(SettableApiFuture.<String>create());
+    task.put(Arrays.asList(record(0, 1, null, "a"), record(0, 2, null, "b")));
+    assertEquals(2, task.pendingPublishCount());
+    task.put(Collections.<SinkRecord>emptyList());
+    assertEquals(1, task.pendingPublishCount());
+  }
+
+  private static Map<TopicPartition, OffsetAndMetadata> partitions(int... partitions) {
+    Map<TopicPartition, OffsetAndMetadata> partitionOffsets = new HashMap<>();
+    for (int partition : partitions) {
+      partitionOffsets.put(new TopicPartition(KAFKA_TOPIC, partition), null);
+    }
+    return partitionOffsets;
+  }
+
+  private static ApiFuture<String> published() {
+    return ApiFutures.immediateFuture("id");
+  }
+
+  private static ApiFuture<String> failed(Throwable error) {
+    return ApiFutures.immediateFailedFuture(error);
+  }
+
+  private static ApiException apiError(StatusCode.Code code, boolean retryable) {
+    StatusCode statusCode =
+        new StatusCode() {
+          @Override
+          public Code getCode() {
+            return code;
+          }
+
+          @Override
+          public Object getTransportCode() {
+            return code;
+          }
+        };
+    return new ApiException(new Exception(code + " from Pub/Sub"), statusCode, retryable);
   }
 }
