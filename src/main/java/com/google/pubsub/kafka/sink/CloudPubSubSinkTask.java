@@ -18,13 +18,12 @@ package com.google.pubsub.kafka.sink;
 import static com.google.pubsub.kafka.common.ConnectorUtils.getSystemExecutor;
 
 import com.google.api.core.ApiFuture;
-import com.google.api.core.ApiFutures;
-import com.google.api.core.SettableApiFuture;
 import com.google.api.gax.batching.BatchingSettings;
 import com.google.api.gax.batching.FlowControlSettings;
 import com.google.api.gax.batching.FlowController;
 import com.google.api.gax.core.FixedExecutorProvider;
 import com.google.api.gax.retrying.RetrySettings;
+import com.google.api.gax.rpc.ApiException;
 import com.google.cloud.pubsub.v1.Publisher;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.protobuf.ByteString;
@@ -45,6 +44,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
@@ -54,6 +55,7 @@ import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.data.Time;
 import org.apache.kafka.connect.data.Values;
+import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.errors.DataException;
 import org.apache.kafka.connect.header.ConnectHeaders;
 import org.apache.kafka.connect.header.Header;
@@ -73,11 +75,12 @@ import org.threeten.bp.Duration;
 public class CloudPubSubSinkTask extends SinkTask {
   private static final Logger log = LoggerFactory.getLogger(CloudPubSubSinkTask.class);
 
-  // Maps a topic to another map which contains the outstanding futures per partition
-  private Map<String, Map<Integer, OutstandingFuturesForPartition>> allOutstandingFutures =
-      new HashMap<>();
+  // Maps each topic partition, as the worker commits its offsets, to the publishes that flush()
+  // has not handled yet.
+  private final Map<TopicPartition, List<PendingPublish>> pendingPublishes = new HashMap<>();
   private String cpsProject;
   private String cpsTopic;
+  private String fullTopicName;
   private String cpsEndpoint;
   private boolean useEmulator;
   private String messageBodyName;
@@ -96,15 +99,25 @@ public class CloudPubSubSinkTask extends SinkTask {
   private long compressionBytesThreshold;
   private ConnectorCredentialsProvider gcpCredentialsProvider;
   private com.google.cloud.pubsub.v1.Publisher publisher;
+  // Set once a failure stops the task. Throwing from flush() only makes the worker rewind and send
+  // the records again, so put() and flush() keep throwing this to fail the task instead.
+  private ConnectException fatalError;
+  private boolean originalTopicSupported = true;
   private final JsonConverter jsonConverter = createJsonConverter();
   // True when messageBodyName is set, so struct and map values are split into body and attributes.
   private boolean splitBody;
   // The record being converted, so a warning can say where it is.
   private SinkRecord currentRecord;
 
-  /** Holds a list of the publishing futures that have not been processed for a single partition. */
-  private class OutstandingFuturesForPartition {
-    public List<ApiFuture<String>> futures = new ArrayList<>();
+  /** A message handed to the publisher, and the record it was built from. */
+  private static class PendingPublish {
+    private final SinkRecord record;
+    private final ApiFuture<String> future;
+
+    PendingPublish(SinkRecord record, ApiFuture<String> future) {
+      this.record = record;
+      this.future = future;
+    }
   }
 
   /**
@@ -133,6 +146,7 @@ public class CloudPubSubSinkTask extends SinkTask {
     Map<String, Object> validatedProps = new CloudPubSubSinkConnector().config().parse(props);
     cpsProject = validatedProps.get(ConnectorUtils.CPS_PROJECT_CONFIG).toString();
     cpsTopic = validatedProps.get(ConnectorUtils.CPS_TOPIC_CONFIG).toString();
+    fullTopicName = ProjectTopicName.format(cpsProject, cpsTopic);
     cpsEndpoint = validatedProps.get(ConnectorUtils.CPS_ENDPOINT).toString();
     useEmulator = (Boolean) validatedProps.get(ConnectorUtils.CPS_USE_EMULATOR);
     maxBufferSize = (Integer) validatedProps.get(CloudPubSubSinkConnector.MAX_BUFFER_SIZE_CONFIG);
@@ -168,6 +182,8 @@ public class CloudPubSubSinkTask extends SinkTask {
 
   @Override
   public void put(Collection<SinkRecord> sinkRecords) {
+    throwIfFailed();
+    forgetPublished();
     log.debug("Received " + sinkRecords.size() + " messages to send to CPS.");
     for (SinkRecord record : sinkRecords) {
       log.trace("Received record: " + record.toString());
@@ -205,9 +221,6 @@ public class CloudPubSubSinkTask extends SinkTask {
       }
       if (attributes.isEmpty() && (value == null || value.isEmpty())) {
         log.warn("Message received with no value and no attributes. Not publishing message");
-        SettableApiFuture<String> nullMessageFuture = SettableApiFuture.<String>create();
-        nullMessageFuture.set("No message");
-        addPendingMessageFuture(record.topic(), record.kafkaPartition(), nullMessageFuture);
         continue;
       }
       PubsubMessage.Builder builder = PubsubMessage.newBuilder();
@@ -222,7 +235,7 @@ public class CloudPubSubSinkTask extends SinkTask {
       }
 
       PubsubMessage message = builder.build();
-      publishMessage(record.topic(), record.kafkaPartition(), message);
+      publishMessage(record, message);
     }
   }
 
@@ -461,51 +474,141 @@ public class CloudPubSubSinkTask extends SinkTask {
   @Override
   public void flush(Map<TopicPartition, OffsetAndMetadata> partitionOffsets) {
     log.debug("Flushing...");
-    // Process results of all the outstanding futures specified by each TopicPartition.
-    for (Map.Entry<TopicPartition, OffsetAndMetadata> partitionOffset :
-        partitionOffsets.entrySet()) {
-      log.trace("Received flush for partition " + partitionOffset.getKey().toString());
-      Map<Integer, OutstandingFuturesForPartition> outstandingFuturesForTopic =
-          allOutstandingFutures.get(partitionOffset.getKey().topic());
-      if (outstandingFuturesForTopic == null) {
-        continue;
+    throwIfFailed();
+    List<PendingPublish> publishes = new ArrayList<>();
+    for (TopicPartition partition : partitionOffsets.keySet()) {
+      log.trace("Received flush for partition " + partition.toString());
+      List<PendingPublish> publishesForPartition = pendingPublishes.remove(partition);
+      if (publishesForPartition != null) {
+        publishes.addAll(publishesForPartition);
       }
-      OutstandingFuturesForPartition outstandingFutures =
-          outstandingFuturesForTopic.get(partitionOffset.getKey().partition());
-      if (outstandingFutures == null) {
-        continue;
+    }
+    // failureOf() waits for each publish, so every one has finished before a failure is reported.
+    PendingPublish firstFailed = null;
+    try {
+      for (PendingPublish publish : publishes) {
+        if (failureOf(publish.future) != null && firstFailed == null) {
+          firstFailed = publish;
+        }
       }
+    } catch (ConnectException e) {
+      fatalError = e;
+      throw e;
+    }
+    if (firstFailed != null) {
+      fatalError = fatal(firstFailed, failureOf(firstFailed.future));
+      throw fatalError;
+    }
+  }
+
+  @Override
+  public void close(Collection<TopicPartition> partitions) {
+    // flush() has already handled these partitions, unless the worker lost them without a commit.
+    // Their records are then redelivered to the task that takes the partitions over.
+    for (TopicPartition partition : partitions) {
+      pendingPublishes.remove(partition);
+    }
+  }
+
+  private void throwIfFailed() {
+    if (fatalError != null) {
+      throw fatalError;
+    }
+  }
+
+  /**
+   * Forgets the publishes that already succeeded, so that their records and messages are not kept
+   * until the next flush().
+   */
+  private void forgetPublished() {
+    for (List<PendingPublish> publishes : pendingPublishes.values()) {
+      publishes.removeIf(publish -> publish.future.isDone() && failureOf(publish.future) == null);
+    }
+  }
+
+  @VisibleForTesting
+  int pendingPublishCount() {
+    int count = 0;
+    for (List<PendingPublish> publishes : pendingPublishes.values()) {
+      count += publishes.size();
+    }
+    return count;
+  }
+
+  private ConnectException fatal(PendingPublish publish, Throwable error) {
+    return new ConnectException(
+        "Failed to publish "
+            + describe(publish.record)
+            + " to "
+            + fullTopicName
+            + ": "
+            + describe(error)
+            + ". The task is stopping; when it restarts, it publishes again from the last"
+            + " committed offset.",
+        error);
+  }
+
+  /** Describes where a record came from, without any of its data. */
+  private String describe(SinkRecord record) {
+    TopicPartition partition = originalTopicPartition(record);
+    long offset = originalTopicSupported ? record.originalKafkaOffset() : record.kafkaOffset();
+    return "the record at topic "
+        + partition.topic()
+        + ", partition "
+        + partition.partition()
+        + ", offset "
+        + offset;
+  }
+
+  /** Describes a publish error, starting with its gRPC code if it has one. */
+  static String describe(Throwable error) {
+    if (!(error instanceof ApiException)) {
+      return error.toString();
+    }
+    // The cause is the gRPC error, whose message is the code and Pub/Sub's description.
+    String code = ((ApiException) error).getStatusCode().getCode().toString();
+    Throwable cause = error.getCause() != null ? error.getCause() : error;
+    String description = cause.getMessage() == null ? "" : cause.getMessage();
+    return description.startsWith(code) ? description : code + ": " + description;
+  }
+
+  /** Returns the error a completed publish failed with, or null if it succeeded. */
+  private static Throwable failureOf(ApiFuture<String> future) {
+    try {
+      future.get();
+      return null;
+    } catch (ExecutionException e) {
+      return e.getCause() != null ? e.getCause() : e;
+    } catch (CancellationException e) {
+      return e;
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new ConnectException("Interrupted while waiting for publishes to Cloud Pub/Sub", e);
+    }
+  }
+
+  /** Publishes a message and keeps it until flush() handles the result. */
+  private void publishMessage(SinkRecord record, PubsubMessage message) {
+    PendingPublish publish = new PendingPublish(record, publisher.publish(message));
+    pendingPublishes
+        .computeIfAbsent(originalTopicPartition(record), partition -> new ArrayList<>())
+        .add(publish);
+  }
+
+  /**
+   * Returns the topic partition the worker commits the record's offset for: the one the record was
+   * consumed from, before any SMT changed it. Connect before 3.6 does not expose it, so this falls
+   * back to the record's own topic partition there.
+   */
+  private TopicPartition originalTopicPartition(SinkRecord record) {
+    if (originalTopicSupported) {
       try {
-        ApiFutures.allAsList(outstandingFutures.futures).get();
-      } catch (Exception e) {
-        throw new RuntimeException(e);
-      } finally {
-        outstandingFutures.futures.clear();
+        return new TopicPartition(record.originalTopic(), record.originalKafkaPartition());
+      } catch (NoSuchMethodError e) {
+        originalTopicSupported = false;
       }
     }
-    allOutstandingFutures.clear();
-  }
-
-  /** Publish all the messages in a partition and store the Future's for each publish request. */
-  private void publishMessage(String topic, Integer partition, PubsubMessage message) {
-    addPendingMessageFuture(topic, partition, publisher.publish(message));
-  }
-
-  private void addPendingMessageFuture(String topic, Integer partition, ApiFuture<String> future) {
-    // Get a map containing all futures per partition for the passed in topic.
-    Map<Integer, OutstandingFuturesForPartition> outstandingFuturesForTopic =
-        allOutstandingFutures.get(topic);
-    if (outstandingFuturesForTopic == null) {
-      outstandingFuturesForTopic = new HashMap<>();
-      allOutstandingFutures.put(topic, outstandingFuturesForTopic);
-    }
-    // Get the object containing the outstanding futures for this topic and partition..
-    OutstandingFuturesForPartition outstandingFutures = outstandingFuturesForTopic.get(partition);
-    if (outstandingFutures == null) {
-      outstandingFutures = new OutstandingFuturesForPartition();
-      outstandingFuturesForTopic.put(partition, outstandingFutures);
-    }
-    outstandingFutures.futures.add(future);
+    return new TopicPartition(record.topic(), record.kafkaPartition());
   }
 
   private void createPublisher() {
