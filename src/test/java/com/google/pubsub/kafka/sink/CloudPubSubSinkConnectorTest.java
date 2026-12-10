@@ -113,6 +113,12 @@ public class CloudPubSubSinkConnectorTest {
   }
 
   @Test
+  public void testConfigDefaultsEndpointToEmpty() {
+    Map<String, Object> parsed = connector.config().parse(props);
+    assertEquals("", parsed.get(ConnectorUtils.CPS_ENDPOINT));
+  }
+
+  @Test
   public void testBehaviorOnErrorDefaultsToFail() {
     Map<String, Object> parsed = connector.config().parse(props);
     assertEquals("fail", parsed.get(CloudPubSubSinkConnector.BEHAVIOR_ON_ERROR));
