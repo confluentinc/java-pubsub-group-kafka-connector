@@ -24,11 +24,13 @@ import com.google.api.gax.batching.FlowController;
 import com.google.api.gax.core.FixedExecutorProvider;
 import com.google.api.gax.retrying.RetrySettings;
 import com.google.api.gax.rpc.ApiException;
+import com.google.api.gax.rpc.StatusCode;
 import com.google.cloud.pubsub.v1.Publisher;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.protobuf.ByteString;
 import com.google.pubsub.kafka.common.ConnectorCredentialsProvider;
 import com.google.pubsub.kafka.common.ConnectorUtils;
+import com.google.pubsub.kafka.sink.CloudPubSubSinkConnector.BehaviorOnError;
 import com.google.pubsub.kafka.sink.CloudPubSubSinkConnector.OrderingKeySource;
 import com.google.pubsub.v1.ProjectTopicName;
 import com.google.pubsub.v1.PubsubMessage;
@@ -40,12 +42,14 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
@@ -62,6 +66,7 @@ import org.apache.kafka.connect.header.Header;
 import org.apache.kafka.connect.json.DecimalFormat;
 import org.apache.kafka.connect.json.JsonConverter;
 import org.apache.kafka.connect.json.JsonConverterConfig;
+import org.apache.kafka.connect.sink.ErrantRecordReporter;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.apache.kafka.connect.sink.SinkTask;
 import org.slf4j.Logger;
@@ -78,6 +83,8 @@ public class CloudPubSubSinkTask extends SinkTask {
   // Maps each topic partition, as the worker commits its offsets, to the publishes that flush()
   // has not handled yet.
   private final Map<TopicPartition, List<PendingPublish>> pendingPublishes = new HashMap<>();
+  // Writes structs, maps and arrays as plain JSON, with decimals as numbers.
+  private final JsonConverter jsonConverter = createJsonConverter();
   private String cpsProject;
   private String cpsTopic;
   private String fullTopicName;
@@ -91,42 +98,74 @@ public class CloudPubSubSinkTask extends SinkTask {
   private int maxDelayThresholdMs;
   private int maxRequestTimeoutMs;
   private int maxTotalTimeoutMs;
+  private int retryBackoffMs;
   private int maxShutdownTimeoutMs;
   private boolean includeMetadata;
   private boolean includeHeaders;
   private OrderingKeySource orderingKeySource;
+  private BehaviorOnError behaviorOnError;
   private boolean enableCompression;
   private long compressionBytesThreshold;
   private ConnectorCredentialsProvider gcpCredentialsProvider;
   private com.google.cloud.pubsub.v1.Publisher publisher;
+  private ErrantRecordReporter reporter;
+  // True when a failed publish sends its record to the dead letter queue, which needs the record
+  // itself. Otherwise only where the record came from is kept while it is published.
+  private boolean keepRecords;
   // Set once a failure stops the task. Throwing from flush() only makes the worker rewind and send
   // the records again, so put() and flush() keep throwing this to fail the task instead.
   private ConnectException fatalError;
   private boolean originalTopicSupported = true;
-  private final JsonConverter jsonConverter = createJsonConverter();
   // True when messageBodyName is set, so struct and map values are split into body and attributes.
   private boolean splitBody;
   // The record being converted, so a warning can say where it is.
   private SinkRecord currentRecord;
 
-  /** A message handed to the publisher, and the record it was built from. */
+  /**
+   * A message handed to the publisher, and where the record it was built from came from. The record
+   * itself is kept only when a failed publish sends it to the dead letter queue.
+   */
   private static class PendingPublish {
+    // The topic partition and offset the worker commits for the record, before any SMT.
+    private final TopicPartition partition;
+    private final long offset;
+    // Null unless keepRecords is true.
     private final SinkRecord record;
+    private final String orderingKey;
     private final ApiFuture<String> future;
 
-    PendingPublish(SinkRecord record, ApiFuture<String> future) {
+    PendingPublish(
+        TopicPartition partition,
+        long offset,
+        SinkRecord record,
+        String orderingKey,
+        ApiFuture<String> future) {
+      this.partition = partition;
+      this.offset = offset;
       this.record = record;
+      this.orderingKey = orderingKey;
       this.future = future;
     }
   }
 
-  /**
-   * Holds a list of the unpublished messages for a single partition and the total size in bytes of
-   * the messages in the list.
-   */
-  private class UnpublishedMessagesForPartition {
-    public List<PubsubMessage> messages = new ArrayList<>();
-    public int size = 0;
+  /** How flush() handles a publish that failed. */
+  private enum PublishFailure {
+    /** Pub/Sub rejected the request the message was sent in. */
+    INVALID_MESSAGE,
+    /**
+     * The publisher retried a temporary error until the total timeout ran out. Nothing is wrong
+     * with the message, so it stops the task instead of going to the dead letter queue.
+     */
+    OUT_OF_RETRIES,
+    /** Never sent because an earlier message with the same ordering key failed. */
+    CANCELLED,
+    /** Not specific to the message, such as a missing topic or permission. */
+    FATAL;
+
+    /** True when the failure is not the record's fault, so the task stops. */
+    boolean stopsTask() {
+      return this == FATAL || this == OUT_OF_RETRIES;
+    }
   }
 
   public CloudPubSubSinkTask() {}
@@ -160,6 +199,7 @@ public class CloudPubSubSinkTask extends SinkTask {
     maxRequestTimeoutMs =
         (Integer) validatedProps.get(CloudPubSubSinkConnector.MAX_REQUEST_TIMEOUT_MS);
     maxTotalTimeoutMs = (Integer) validatedProps.get(CloudPubSubSinkConnector.MAX_TOTAL_TIMEOUT_MS);
+    retryBackoffMs = (Integer) validatedProps.get(CloudPubSubSinkConnector.RETRY_BACKOFF_MS);
     maxShutdownTimeoutMs =
         (Integer) validatedProps.get(CloudPubSubSinkConnector.MAX_SHUTDOWN_TIMEOUT_MS);
     messageBodyName = (String) validatedProps.get(CloudPubSubSinkConnector.CPS_MESSAGE_BODY_NAME);
@@ -169,10 +209,15 @@ public class CloudPubSubSinkTask extends SinkTask {
     orderingKeySource =
         OrderingKeySource.getEnum(
             (String) validatedProps.get(CloudPubSubSinkConnector.ORDERING_KEY_SOURCE));
+    behaviorOnError =
+        BehaviorOnError.getEnum(
+            (String) validatedProps.get(CloudPubSubSinkConnector.BEHAVIOR_ON_ERROR));
     enableCompression = (Boolean) validatedProps.get(CloudPubSubSinkConnector.ENABLE_COMPRESSION);
     compressionBytesThreshold =
         (Long) validatedProps.get(CloudPubSubSinkConnector.COMPRESSION_BYTES_THRESHOLD);
     gcpCredentialsProvider = ConnectorCredentialsProvider.fromConfig(validatedProps);
+    reporter = getErrantRecordReporter();
+    keepRecords = behaviorOnError == BehaviorOnError.LOG && reporter != null;
     if (publisher == null) {
       // Only do this if we did not use the constructor.
       createPublisher();
@@ -180,63 +225,123 @@ public class CloudPubSubSinkTask extends SinkTask {
     log.info("Start CloudPubSubSinkTask");
   }
 
+  /** Returns the worker's dead letter queue reporter, or null if it has none. */
+  private ErrantRecordReporter getErrantRecordReporter() {
+    if (context == null) {
+      return null;
+    }
+    try {
+      return context.errantRecordReporter();
+    } catch (NoSuchMethodError | NoClassDefFoundError e) {
+      // Connect before 2.6 has no dead letter queue for connectors.
+      return null;
+    }
+  }
+
   @Override
   public void put(Collection<SinkRecord> sinkRecords) {
     throwIfFailed();
-    forgetPublished();
+    handleFinishedPublishes();
     log.debug("Received " + sinkRecords.size() + " messages to send to CPS.");
     for (SinkRecord record : sinkRecords) {
-      log.trace("Received record: " + record.toString());
-      Map<String, String> attributes = new HashMap<>();
-      currentRecord = record;
-      ByteString value = handleValue(record.valueSchema(), record.value(), attributes);
-      String key = null;
-      String partition = record.kafkaPartition().toString();
-      if (record.key() != null) {
-        key = toAttributeValue(record.keySchema(), record.key());
-        attributes.put(ConnectorUtils.CPS_MESSAGE_KEY_ATTRIBUTE, key);
+      if (log.isTraceEnabled()) {
+        log.trace("Received record: " + record.toString());
       }
-      if (includeMetadata) {
-        attributes.put(ConnectorUtils.KAFKA_TOPIC_ATTRIBUTE, record.topic());
-        attributes.put(ConnectorUtils.KAFKA_PARTITION_ATTRIBUTE, partition);
-        attributes.put(ConnectorUtils.KAFKA_OFFSET_ATTRIBUTE, Long.toString(record.kafkaOffset()));
-        if (record.timestamp() != null) {
-          attributes.put(ConnectorUtils.KAFKA_TIMESTAMP_ATTRIBUTE, record.timestamp().toString());
+      PubsubMessage message;
+      try {
+        message = buildMessage(record);
+      } catch (RuntimeException e) {
+        // A DataException explains itself, without record data. Any other exception's message can
+        // quote the record, so it is logged only at DEBUG, and the error carries a stand-in that
+        // names the exception class and keeps the stack trace.
+        String reason = e.getMessage();
+        RuntimeException cause = e;
+        if (!(e instanceof DataException)) {
+          log.debug("Could not convert " + describe(record) + ".", e);
+          reason = e.getClass().getName();
+          cause = withoutMessages(e);
         }
+        // The worker waits for dead letter queue writes made during put() before it commits.
+        handleFailedRecord(
+            record,
+            describe(record),
+            "it cannot be made into a valid Pub/Sub message: " + reason,
+            cause);
+        continue;
       }
-      if (includeHeaders) {
-        // A header never replaces an attribute set from the record's value, key or metadata.
-        Set<String> recordAttributes = new HashSet<>(attributes.keySet());
-        for (Header header : getRecordHeaders(record)) {
-          if (recordAttributes.contains(header.key())) {
-            warnDroppedHeader(
-                record,
-                header.key(),
-                "the message already has an attribute with that name; the record is published"
-                    + " without the header");
-            continue;
-          }
-          attributes.put(header.key(), headerText(header));
-        }
-      }
-      if (attributes.isEmpty() && (value == null || value.isEmpty())) {
+      if (message == null) {
         log.warn("Message received with no value and no attributes. Not publishing message");
         continue;
       }
-      PubsubMessage.Builder builder = PubsubMessage.newBuilder();
-      builder.putAllAttributes(attributes);
-      if (value != null) {
-        builder.setData(value);
-      }
-      if (orderingKeySource == OrderingKeySource.KEY && key != null && !key.isEmpty()) {
-        builder.setOrderingKey(key);
-      } else if (orderingKeySource == OrderingKeySource.PARTITION) {
-        builder.setOrderingKey(partition);
-      }
-
-      PubsubMessage message = builder.build();
       publishMessage(record, message);
     }
+  }
+
+  /**
+   * Returns a copy of an exception and its causes in which each message is the class name of the
+   * original. The stack traces are kept, so the copy still shows where the error happened.
+   */
+  @VisibleForTesting
+  static RuntimeException withoutMessages(Throwable error) {
+    RuntimeException copy =
+        new RuntimeException(
+            error.getClass().getName(),
+            error.getCause() == null || error.getCause() == error
+                ? null
+                : withoutMessages(error.getCause()));
+    copy.setStackTrace(error.getStackTrace());
+    return copy;
+  }
+
+  /** Builds the message for a record, or returns null if the record has nothing to publish. */
+  private PubsubMessage buildMessage(SinkRecord record) {
+    Map<String, String> attributes = new HashMap<>();
+    currentRecord = record;
+    ByteString value = handleValue(record.valueSchema(), record.value(), attributes);
+    String key = null;
+    String partition = record.kafkaPartition().toString();
+    if (record.key() != null) {
+      key = toAttributeValue(record.keySchema(), record.key());
+      attributes.put(ConnectorUtils.CPS_MESSAGE_KEY_ATTRIBUTE, key);
+    }
+    if (includeMetadata) {
+      attributes.put(ConnectorUtils.KAFKA_TOPIC_ATTRIBUTE, record.topic());
+      attributes.put(ConnectorUtils.KAFKA_PARTITION_ATTRIBUTE, partition);
+      attributes.put(ConnectorUtils.KAFKA_OFFSET_ATTRIBUTE, Long.toString(record.kafkaOffset()));
+      if (record.timestamp() != null) {
+        attributes.put(ConnectorUtils.KAFKA_TIMESTAMP_ATTRIBUTE, record.timestamp().toString());
+      }
+    }
+    if (includeHeaders) {
+      // A header never replaces an attribute set from the record's value, key or metadata.
+      Set<String> recordAttributes = new HashSet<>(attributes.keySet());
+      for (Header header : getRecordHeaders(record)) {
+        if (recordAttributes.contains(header.key())) {
+          warnDroppedHeader(
+              record,
+              header.key(),
+              "the message already has an attribute with that name; the record is published"
+                  + " without the header");
+          continue;
+        }
+        attributes.put(header.key(), headerText(header));
+      }
+    }
+    if (attributes.isEmpty() && (value == null || value.isEmpty())) {
+      return null;
+    }
+    PubsubMessage.Builder builder = PubsubMessage.newBuilder();
+    builder.putAllAttributes(attributes);
+    if (value != null) {
+      builder.setData(value);
+    }
+    if (orderingKeySource == OrderingKeySource.KEY && key != null && !key.isEmpty()) {
+      builder.setOrderingKey(key);
+    } else if (orderingKeySource == OrderingKeySource.PARTITION) {
+      builder.setOrderingKey(partition);
+    }
+    PubsubMessage message = builder.build();
+    return message;
   }
 
   private Iterable<? extends Header> getRecordHeaders(SinkRecord record) {
@@ -401,8 +506,9 @@ public class CloudPubSubSinkTask extends SinkTask {
       } else {
         if (valueSchema != null && valueSchema.type().isPrimitive()) {
           // Unlike Struct.put, a map doesn't check its values against the schema. handleValue
-          // checks the body entry.
-          ConnectSchema.validateValue(entry.getKey().toString(), valueSchema, entry.getValue());
+          // checks the body entry. The key is left out of the error: it is record data, and the
+          // error is logged when the record is skipped or sent to the dead letter queue.
+          ConnectSchema.validateValue(valueSchema, entry.getValue());
         }
         attributes.put(entry.getKey().toString(), toAttributeValue(valueSchema, entry.getValue()));
       }
@@ -483,21 +589,12 @@ public class CloudPubSubSinkTask extends SinkTask {
         publishes.addAll(publishesForPartition);
       }
     }
-    // failureOf() waits for each publish, so every one has finished before a failure is reported.
-    PendingPublish firstFailed = null;
     try {
-      for (PendingPublish publish : publishes) {
-        if (failureOf(publish.future) != null && firstFailed == null) {
-          firstFailed = publish;
-        }
-      }
-    } catch (ConnectException e) {
-      fatalError = e;
-      throw e;
-    }
-    if (firstFailed != null) {
-      fatalError = fatal(firstFailed, failureOf(firstFailed.future));
-      throw fatalError;
+      List<Future<Void>> deadLetterWrites = new ArrayList<>();
+      handlePublishResults(publishes, deadLetterWrites);
+      waitForDeadLetterWrites(deadLetterWrites);
+    } catch (RuntimeException e) {
+      throw failTask(e);
     }
   }
 
@@ -517,13 +614,62 @@ public class CloudPubSubSinkTask extends SinkTask {
   }
 
   /**
-   * Forgets the publishes that already succeeded, so that their records and messages are not kept
-   * until the next flush().
+   * Keeps an error that stops the task, so that put() and flush() keep throwing it. When put()
+   * throws, the worker still calls flush() before it commits offsets as the task stops, and that
+   * commit would include the records whose publishes failed.
    */
-  private void forgetPublished() {
+  private ConnectException failTask(RuntimeException e) {
+    fatalError = e instanceof ConnectException ? (ConnectException) e : new ConnectException(e);
+    return fatalError;
+  }
+
+  /**
+   * Handles the publishes that already finished, so that their records are not kept, and their
+   * results not read again, until the next flush(). Succeeded publishes are forgotten. Failed ones
+   * are handled as flush() handles them: an error that stops the task is thrown, and {@code
+   * behavior.on.error} is applied to the others, which also resumes their ordering keys. The worker
+   * waits for dead letter queue writes made during put() before it commits offsets.
+   */
+  private void handleFinishedPublishes() {
+    List<PendingPublish> finished = new ArrayList<>();
     for (List<PendingPublish> publishes : pendingPublishes.values()) {
-      publishes.removeIf(publish -> publish.future.isDone() && failureOf(publish.future) == null);
+      Iterator<PendingPublish> iterator = publishes.iterator();
+      while (iterator.hasNext()) {
+        PendingPublish publish = iterator.next();
+        if (publish.future.isDone()) {
+          finished.add(publish);
+          iterator.remove();
+        }
+      }
     }
+    try {
+      handlePublishResults(finished, null);
+    } catch (RuntimeException e) {
+      throw failTask(e);
+    }
+  }
+
+  /** Resumes the ordering keys of failed publishes, which the publisher paused. */
+  private void resumeOrderingKeys(List<PendingPublish> failed) {
+    Set<String> orderingKeys = new HashSet<>();
+    for (PendingPublish publish : failed) {
+      if (!publish.orderingKey.isEmpty() && orderingKeys.add(publish.orderingKey)) {
+        publisher.resumePublish(publish.orderingKey);
+      }
+    }
+  }
+
+  @VisibleForTesting
+  int keptRecordCount() {
+    int count = 0;
+    for (List<PendingPublish> publishes : pendingPublishes.values()) {
+      for (PendingPublish publish : publishes) {
+        if (publish.record != null) {
+          count++;
+        }
+      }
+    }
+    return count;
   }
 
   @VisibleForTesting
@@ -535,23 +681,136 @@ public class CloudPubSubSinkTask extends SinkTask {
     return count;
   }
 
+  /**
+   * Waits for the publishes and applies {@code behavior.on.error} to the ones that failed. Returns
+   * normally once every failure is handled, so that the offsets of the published records and of the
+   * failed ones can both be committed. Dead letter queue writes are added to {@code
+   * deadLetterWrites}, unless it is null because the worker waits for them.
+   */
+  private void handlePublishResults(
+      List<PendingPublish> publishes, List<Future<Void>> deadLetterWrites) {
+    // failureOf() waits for each publish, so every one has finished before any failure is handled.
+    // Each failure is read once: reading a failed future creates a new exception every time.
+    List<PendingPublish> failed = new ArrayList<>();
+    List<Throwable> errors = new ArrayList<>();
+    for (PendingPublish publish : publishes) {
+      Throwable error = failureOf(publish.future);
+      if (error != null) {
+        failed.add(publish);
+        errors.add(error);
+      }
+    }
+    if (failed.isEmpty()) {
+      return;
+    }
+
+    // An error that is not specific to one record stops the task before any record is skipped.
+    // So does running out of retries: Pub/Sub was unavailable or throttling, nothing was wrong with
+    // the records, and the restarted task publishes them again from the last committed offset.
+    for (int i = 0; i < failed.size(); i++) {
+      if (classify(failed.get(i), errors.get(i)).stopsTask()) {
+        throw fatal(failed.get(i), errors.get(i));
+      }
+    }
+
+    // Pub/Sub rejects a whole request for one bad message without saying which one, so every
+    // message in that request is handled the same way.
+    for (int i = 0; i < failed.size(); i++) {
+      PendingPublish publish = failed.get(i);
+      Throwable error = errors.get(i);
+      handleFailedPublish(publish, failureReason(publish, error), error, deadLetterWrites);
+    }
+
+    // A failed publish pauses its ordering key in the publisher, which then cancels every later
+    // message with that key until the key is resumed. The keys are resumed only once every failed
+    // record is handled: when behavior.on.error stops the task, they stay paused, so that no more
+    // records with those keys are published only to be published again after the restart.
+    resumeOrderingKeys(failed);
+  }
+
+  private String failureReason(PendingPublish publish, Throwable error) {
+    PublishFailure failure = classify(publish, error);
+    switch (failure) {
+      case INVALID_MESSAGE:
+        return "Pub/Sub rejected the publish request this record was sent in, which can hold up to "
+            + maxBufferSize
+            + " messages; this record may not be the one at fault: "
+            + describe(error);
+      case CANCELLED:
+        return "it was not sent because an earlier message with the same ordering key failed";
+      default:
+        // Fatal failures and running out of retries stop the task before records are handled.
+        throw new IllegalStateException("No record-level reason for a " + failure + " failure");
+    }
+  }
+
+  private void handleFailedPublish(
+      PendingPublish publish, String reason, Throwable error, List<Future<Void>> deadLetterWrites) {
+    Future<Void> deadLetterWrite =
+        handleFailedRecord(publish.record, describe(publish), reason, error);
+    if (deadLetterWrite != null && deadLetterWrites != null) {
+      deadLetterWrites.add(deadLetterWrite);
+    }
+  }
+
+  /**
+   * Applies {@code behavior.on.error} to a record that could not be published. {@code record} is
+   * only read to send it to the dead letter queue. Returns the dead letter queue write, or null if
+   * the record was not sent to the dead letter queue.
+   */
+  private Future<Void> handleFailedRecord(
+      SinkRecord record, String location, String reason, Throwable error) {
+    String message = "Failed to publish " + location + " to " + fullTopicName + ": " + reason;
+    switch (behaviorOnError) {
+      case LOG:
+        if (reporter == null) {
+          log.warn(message + ". No dead letter queue is configured, so the record is skipped.");
+          return null;
+        }
+        log.debug(message + ". Sending the record to the dead letter queue.");
+        // Report the record exactly as the worker passed it, so that the worker writes the original
+        // bytes and tracks the write under the topic partition the record was consumed from.
+        return reporter.report(record, new DataException(message, error));
+      case IGNORE:
+        log.debug(message + ". Skipping the record.", error);
+        return null;
+      default:
+        throw new DataException(message, error);
+    }
+  }
+
   private ConnectException fatal(PendingPublish publish, Throwable error) {
+    String reason =
+        classify(publish, error) == PublishFailure.OUT_OF_RETRIES
+            ? "publishing still failed after retrying for up to "
+                + CloudPubSubSinkConnector.MAX_TOTAL_TIMEOUT_MS
+                + "="
+                + maxTotalTimeoutMs
+                + " ms ("
+                + CloudPubSubSinkConnector.RETRY_BACKOFF_MS
+                + "="
+                + retryBackoffMs
+                + "): "
+                + describe(error)
+                + ". The error is not specific to this record, so the task is stopping; when it"
+                + " restarts, it publishes again from the last committed offset."
+            : describe(error)
+                + ". The error is not specific to this record, so the task is stopping.";
     return new ConnectException(
-        "Failed to publish "
-            + describe(publish.record)
-            + " to "
-            + fullTopicName
-            + ": "
-            + describe(error)
-            + ". The task is stopping; when it restarts, it publishes again from the last"
-            + " committed offset.",
-        error);
+        "Failed to publish " + describe(publish) + " to " + fullTopicName + ": " + reason, error);
   }
 
   /** Describes where a record came from, without any of its data. */
   private String describe(SinkRecord record) {
     TopicPartition partition = originalTopicPartition(record);
-    long offset = originalTopicSupported ? record.originalKafkaOffset() : record.kafkaOffset();
+    return describe(partition, originalOffset(record));
+  }
+
+  private static String describe(PendingPublish publish) {
+    return describe(publish.partition, publish.offset);
+  }
+
+  private static String describe(TopicPartition partition, long offset) {
     return "the record at topic "
         + partition.topic()
         + ", partition "
@@ -572,6 +831,24 @@ public class CloudPubSubSinkTask extends SinkTask {
     return description.startsWith(code) ? description : code + ": " + description;
   }
 
+  private static PublishFailure classify(PendingPublish publish, Throwable error) {
+    if (error instanceof CancellationException) {
+      // The publisher cancels a message only when an earlier one with the same ordering key failed.
+      // Any other cancellation is unexpected, so it stops the task.
+      return publish.orderingKey.isEmpty() ? PublishFailure.FATAL : PublishFailure.CANCELLED;
+    }
+    if (error instanceof ApiException) {
+      ApiException apiError = (ApiException) error;
+      if (apiError.getStatusCode().getCode() == StatusCode.Code.INVALID_ARGUMENT) {
+        return PublishFailure.INVALID_MESSAGE;
+      }
+      if (apiError.isRetryable()) {
+        return PublishFailure.OUT_OF_RETRIES;
+      }
+    }
+    return PublishFailure.FATAL;
+  }
+
   /** Returns the error a completed publish failed with, or null if it succeeded. */
   private static Throwable failureOf(ApiFuture<String> future) {
     try {
@@ -587,12 +864,42 @@ public class CloudPubSubSinkTask extends SinkTask {
     }
   }
 
-  /** Publishes a message and keeps it until flush() handles the result. */
+  /**
+   * Waits for the dead letter queue writes made during flush(). The worker only waits for the ones
+   * made during put(), and an offset must not be committed for a record that reached neither
+   * Pub/Sub nor the dead letter queue.
+   */
+  private static void waitForDeadLetterWrites(List<Future<Void>> deadLetterWrites) {
+    for (Future<Void> deadLetterWrite : deadLetterWrites) {
+      try {
+        deadLetterWrite.get();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new ConnectException("Interrupted while writing to the dead letter queue", e);
+      } catch (ExecutionException e) {
+        throw new ConnectException(
+            "Failed to write a record to the dead letter queue", e.getCause());
+      }
+    }
+  }
+
+  /** Publishes a message and keeps track of it until put() or flush() handles the result. */
   private void publishMessage(SinkRecord record, PubsubMessage message) {
-    PendingPublish publish = new PendingPublish(record, publisher.publish(message));
-    pendingPublishes
-        .computeIfAbsent(originalTopicPartition(record), partition -> new ArrayList<>())
-        .add(publish);
+    TopicPartition partition = originalTopicPartition(record);
+    PendingPublish publish =
+        new PendingPublish(
+            partition,
+            originalOffset(record),
+            keepRecords ? record : null,
+            message.getOrderingKey(),
+            publisher.publish(message));
+    pendingPublishes.computeIfAbsent(partition, p -> new ArrayList<>()).add(publish);
+  }
+
+  /** Returns the offset the worker commits for the record, before any SMT changed it. */
+  private long originalOffset(SinkRecord record) {
+    // originalTopicPartition() has already found out whether the original offset is available.
+    return originalTopicSupported ? record.originalKafkaOffset() : record.kafkaOffset();
   }
 
   /**
@@ -632,18 +939,7 @@ public class CloudPubSubSinkTask extends SinkTask {
     com.google.cloud.pubsub.v1.Publisher.Builder builder =
         com.google.cloud.pubsub.v1.Publisher.newBuilder(fullTopic)
             .setBatchingSettings(batchingSettings.build())
-            .setRetrySettings(
-                RetrySettings.newBuilder()
-                    // All values that are not configurable come from the defaults for the publisher
-                    // client library.
-                    .setTotalTimeout(Duration.ofMillis(maxTotalTimeoutMs))
-                    .setMaxRpcTimeout(Duration.ofMillis(maxRequestTimeoutMs))
-                    .setInitialRetryDelay(Duration.ofMillis(5))
-                    .setRetryDelayMultiplier(2)
-                    .setMaxRetryDelay(Duration.ofMillis(Long.MAX_VALUE))
-                    .setInitialRpcTimeout(Duration.ofSeconds(10))
-                    .setRpcTimeoutMultiplier(2)
-                    .build())
+            .setRetrySettings(buildRetrySettings())
             .setExecutorProvider(FixedExecutorProvider.create(getSystemExecutor()));
 
     // Configure endpoint, credentials and channel based on whether we're using emulator or
@@ -672,6 +968,25 @@ public class CloudPubSubSinkTask extends SinkTask {
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
+  }
+
+  @VisibleForTesting
+  RetrySettings buildRetrySettings() {
+    return RetrySettings.newBuilder()
+        // The other values that are not configurable come from the defaults of earlier versions of
+        // the publisher client library.
+        .setTotalTimeout(Duration.ofMillis(maxTotalTimeoutMs))
+        .setMaxRpcTimeout(Duration.ofMillis(maxRequestTimeoutMs))
+        .setInitialRetryDelay(Duration.ofMillis(retryBackoffMs))
+        .setRetryDelayMultiplier(2)
+        // Without a cap, the waits double until one can outlast an outage that has already ended,
+        // or the rest of the total timeout.
+        .setMaxRetryDelay(
+            Duration.ofMillis(
+                Math.max(CloudPubSubSinkConnector.MAX_RETRY_DELAY_MS, retryBackoffMs)))
+        .setInitialRpcTimeout(Duration.ofSeconds(10))
+        .setRpcTimeoutMultiplier(2)
+        .build();
   }
 
   private boolean useFlowControl() {

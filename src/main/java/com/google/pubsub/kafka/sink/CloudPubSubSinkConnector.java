@@ -22,10 +22,12 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.apache.kafka.common.config.Config;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigDef.Importance;
 import org.apache.kafka.common.config.ConfigDef.Type;
 import org.apache.kafka.common.config.ConfigException;
+import org.apache.kafka.common.config.ConfigValue;
 import org.apache.kafka.connect.connector.Task;
 import org.apache.kafka.connect.sink.SinkConnector;
 import org.slf4j.Logger;
@@ -63,6 +65,12 @@ public class CloudPubSubSinkConnector extends SinkConnector {
   public static final String PUBLISH_KAFKA_HEADERS = "headers.publish";
   public static final String ORDERING_KEY_SOURCE = "orderingKeySource";
   public static final String DEFAULT_ORDERING_KEY_SOURCE = "none";
+  public static final String BEHAVIOR_ON_ERROR = "behavior.on.error";
+  public static final String DEFAULT_BEHAVIOR_ON_ERROR = "fail";
+  public static final String RETRY_BACKOFF_MS = "retry.backoff.ms";
+  public static final int DEFAULT_RETRY_BACKOFF_MS = 5;
+  // The longest wait between two retries of a failed publish, unless retry.backoff.ms is longer.
+  public static final int MAX_RETRY_DELAY_MS = 10000;
   public static final boolean DEFAULT_ENABLE_COMPRESSION = false;
   public static final long DEFAULT_COMPRESSION_BYTES_THRESHOLD = 240L;
 
@@ -110,6 +118,33 @@ public class CloudPubSubSinkConnector extends SinkConnector {
                   + Arrays.toString(OrderingKeySource.values()));
         }
       }
+    }
+  }
+
+  /** Defines the accepted values for the {@link #BEHAVIOR_ON_ERROR}. */
+  public enum BehaviorOnError {
+    FAIL("fail"),
+    LOG("log"),
+    IGNORE("ignore");
+
+    private String value;
+
+    BehaviorOnError(String value) {
+      this.value = value;
+    }
+
+    public String toString() {
+      return value;
+    }
+
+    /** Returns the value with the given name, ignoring case, or null if there is none. */
+    public static BehaviorOnError getEnum(String value) {
+      for (BehaviorOnError behavior : BehaviorOnError.values()) {
+        if (behavior.value.equalsIgnoreCase(value)) {
+          return behavior;
+        }
+      }
+      return null;
     }
   }
 
@@ -205,7 +240,20 @@ public class CloudPubSubSinkConnector extends SinkConnector {
             ConfigDef.Range.between(10000, Integer.MAX_VALUE),
             Importance.MEDIUM,
             "The maximum amount of time to wait for a publish to complete (including retries) in "
-                + "Cloud Pub/Sub.")
+                + "Cloud Pub/Sub. If it still fails, the task stops, whatever \""
+                + BEHAVIOR_ON_ERROR
+                + "\" is, and publishes again from the last committed offset when it restarts.")
+        .define(
+            RETRY_BACKOFF_MS,
+            Type.INT,
+            DEFAULT_RETRY_BACKOFF_MS,
+            ConfigDef.Range.between(1, Integer.MAX_VALUE),
+            Importance.LOW,
+            "How long to wait before the first retry of a failed publish to Cloud Pub/Sub. Each "
+                + "later retry waits twice as long as the one before, up to 10 seconds (or this "
+                + "value, if it is longer), until \""
+                + MAX_TOTAL_TIMEOUT_MS
+                + "\" runs out.")
         .define(
             MAX_SHUTDOWN_TIMEOUT_MS,
             Type.INT,
@@ -270,6 +318,22 @@ public class CloudPubSubSinkConnector extends SinkConnector {
             "What to use to populate the Pub/Sub message ordering key. Possible values are "
                 + "\"none\", \"key\", or \"partition\".")
         .define(
+            BEHAVIOR_ON_ERROR,
+            Type.STRING,
+            DEFAULT_BEHAVIOR_ON_ERROR,
+            ConfigDef.CaseInsensitiveValidString.in(
+                BehaviorOnError.FAIL.toString(),
+                BehaviorOnError.LOG.toString(),
+                BehaviorOnError.IGNORE.toString()),
+            Importance.MEDIUM,
+            "What to do with a record that cannot be published to Cloud Pub/Sub, because it cannot "
+                + "be converted or Pub/Sub rejects it. \"fail\" stops the task. \"log\" logs the "
+                + "error and sends the record to the dead letter queue, if one is configured. "
+                + "\"ignore\" skips the record. Errors that are not specific to a record, such as "
+                + "a missing topic or permission, or publishing that still fails after \""
+                + MAX_TOTAL_TIMEOUT_MS
+                + "\", always stop the task.")
+        .define(
             ENABLE_COMPRESSION,
             Type.BOOLEAN,
             DEFAULT_ENABLE_COMPRESSION,
@@ -296,6 +360,28 @@ public class CloudPubSubSinkConnector extends SinkConnector {
             false,
             Importance.LOW,
             "When true, use the Pub/Sub emulator instead of the production service.");
+  }
+
+  /** Validates the configuration when the connector is created or changed. */
+  @Override
+  public Config validate(Map<String, String> connectorConfigs) {
+    Config config = super.validate(connectorConfigs);
+    Map<String, ConfigValue> values = new HashMap<>();
+    for (ConfigValue value : config.configValues()) {
+      values.put(value.name(), value);
+    }
+    ConfigValue retryBackoff = values.get(RETRY_BACKOFF_MS);
+    ConfigValue totalTimeout = values.get(MAX_TOTAL_TIMEOUT_MS);
+    if (retryBackoff.errorMessages().isEmpty()
+        && totalTimeout.errorMessages().isEmpty()
+        && (Integer) retryBackoff.value() >= (Integer) totalTimeout.value()) {
+      retryBackoff.addErrorMessage(
+          RETRY_BACKOFF_MS
+              + " must be less than "
+              + MAX_TOTAL_TIMEOUT_MS
+              + ", otherwise a failed publish is never retried.");
+    }
+    return config;
   }
 
   @Override
