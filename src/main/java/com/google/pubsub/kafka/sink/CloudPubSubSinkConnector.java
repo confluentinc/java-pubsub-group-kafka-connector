@@ -15,13 +15,28 @@
  */
 package com.google.pubsub.kafka.sink;
 
+import com.google.api.gax.core.CredentialsProvider;
+import com.google.api.gax.rpc.ApiException;
+import com.google.api.gax.rpc.StatusCode;
+import com.google.api.pathtemplate.ValidationException;
+import com.google.cloud.pubsub.v1.TopicAdminClient;
+import com.google.cloud.pubsub.v1.TopicAdminSettings;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.iam.v1.TestIamPermissionsRequest;
+import com.google.pubsub.kafka.common.ConnectorCredentialsProvider;
 import com.google.pubsub.kafka.common.ConnectorUtils;
 import com.google.pubsub.kafka.common.Version;
+import com.google.pubsub.v1.ProjectTopicName;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
 import org.apache.kafka.common.config.Config;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigDef.Importance;
@@ -73,6 +88,24 @@ public class CloudPubSubSinkConnector extends SinkConnector {
   public static final int MAX_RETRY_DELAY_MS = 10000;
   public static final boolean DEFAULT_ENABLE_COMPRESSION = false;
   public static final long DEFAULT_COMPRESSION_BYTES_THRESHOLD = 240L;
+
+  // The permission needed to publish, which the roles/pubsub.publisher role grants.
+  static final String PUBLISH_PERMISSION = "pubsub.topics.publish";
+  static final long PERMISSION_CHECK_TIMEOUT_MS = 10000;
+  // A config provider reference, such as ${file:/path:key}, that the worker could not resolve.
+  private static final Pattern CONFIG_PROVIDER_REFERENCE = Pattern.compile("\\$\\{.+}");
+  // The settings that only accept a service account key.
+  private static final List<String> SERVICE_ACCOUNT_CONFIGS =
+      Arrays.asList(
+          ConnectorUtils.GCP_SA_CREDENTIALS_FILE_PATH_CONFIG,
+          ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG);
+  // The credentials settings, in the order ConnectorCredentialsProvider.fromConfig() prefers them.
+  private static final List<String> CREDENTIALS_CONFIGS =
+      Arrays.asList(
+          ConnectorUtils.GCP_SA_CREDENTIALS_FILE_PATH_CONFIG,
+          ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG,
+          ConnectorUtils.GCP_CREDENTIALS_FILE_PATH_CONFIG,
+          ConnectorUtils.GCP_CREDENTIALS_JSON_CONFIG);
 
   /** Defines the accepted values for the {@link #ORDERING_KEY_SOURCE}. */
   public enum OrderingKeySource {
@@ -298,14 +331,14 @@ public class CloudPubSubSinkConnector extends SinkConnector {
             "Path to the GCP Service Account (SA) JSON key file.")
         .define(
             ConnectorUtils.GCP_CREDENTIALS_JSON_CONFIG,
-            Type.STRING,
+            Type.PASSWORD,
             "",
             Importance.HIGH,
             "Due to a potential security vulnerability, prefer "
                 + ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG)
         .define(
             ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG,
-            Type.STRING,
+            Type.PASSWORD,
             "",
             Importance.HIGH,
             "The literal JSON content of the GCP Service Account (SA) key, passed as a string.")
@@ -362,7 +395,11 @@ public class CloudPubSubSinkConnector extends SinkConnector {
             "When true, use the Pub/Sub emulator instead of the production service.");
   }
 
-  /** Validates the configuration when the connector is created or changed. */
+  /**
+   * Validates the configuration when the connector is created or changed. Besides the checks of
+   * each setting, this checks that the credentials can be read and asks Pub/Sub whether they may
+   * publish to the topic, so that these mistakes fail now rather than once records arrive.
+   */
   @Override
   public Config validate(Map<String, String> connectorConfigs) {
     Config config = super.validate(connectorConfigs);
@@ -381,7 +418,201 @@ public class CloudPubSubSinkConnector extends SinkConnector {
               + MAX_TOTAL_TIMEOUT_MS
               + ", otherwise a failed publish is never retried.");
     }
+    validateTopicName(values);
+    // The emulator needs no credentials.
+    if (!Boolean.TRUE.equals(values.get(ConnectorUtils.CPS_USE_EMULATOR).value())) {
+      validateCredentialsAndPermission(values);
+    }
     return config;
+  }
+
+  /**
+   * Checks that the project and topic can be joined into the topic's name, as the task does when it
+   * starts. The name cannot be made when either holds a "/", as when the full
+   * projects/.../topics/... path is pasted in place of the ID.
+   */
+  private static void validateTopicName(Map<String, ConfigValue> values) {
+    ConfigValue project = values.get(ConnectorUtils.CPS_PROJECT_CONFIG);
+    ConfigValue topic = values.get(ConnectorUtils.CPS_TOPIC_CONFIG);
+    if (!project.errorMessages().isEmpty() || !topic.errorMessages().isEmpty()) {
+      return;
+    }
+    try {
+      ProjectTopicName.format((String) project.value(), (String) topic.value());
+    } catch (ValidationException e) {
+      if (((String) project.value()).contains("/")) {
+        project.addErrorMessage(
+            "Set "
+                + ConnectorUtils.CPS_PROJECT_CONFIG
+                + " to the project ID, such as my-project, not a path.");
+      }
+      if (((String) topic.value()).contains("/")) {
+        topic.addErrorMessage(
+            "Set "
+                + ConnectorUtils.CPS_TOPIC_CONFIG
+                + " to the topic ID, such as my-topic, not the full projects/.../topics/... path.");
+      }
+      if (project.errorMessages().isEmpty() && topic.errorMessages().isEmpty()) {
+        topic.addErrorMessage(e.getMessage());
+      }
+    }
+  }
+
+  /**
+   * Checks that the credentials can be read, then asks Pub/Sub whether they may publish to the
+   * topic.
+   */
+  private void validateCredentialsAndPermission(Map<String, ConfigValue> values) {
+    Map<String, Object> credentialsConfigs = new HashMap<>();
+    String credentialsConfig = null;
+    for (String name : CREDENTIALS_CONFIGS) {
+      String text = ConnectorUtils.settingText(values.get(name).value());
+      credentialsConfigs.put(name, text);
+      if (credentialsConfig == null && !text.isEmpty()) {
+        credentialsConfig = name;
+      }
+    }
+    if (credentialsConfig == null) {
+      // The task falls back to the worker's application default credentials, which validation
+      // does not use: they are the worker's identity, not the connector's.
+      return;
+    }
+    if (ConnectorUtils.GCP_CREDENTIALS_FILE_PATH_CONFIG.equals(credentialsConfig)
+        && !"".equals(credentialsConfigs.get(ConnectorUtils.GCP_CREDENTIALS_JSON_CONFIG))) {
+      String message =
+          "Set only one of "
+              + ConnectorUtils.GCP_CREDENTIALS_FILE_PATH_CONFIG
+              + " and "
+              + ConnectorUtils.GCP_CREDENTIALS_JSON_CONFIG
+              + ".";
+      values.get(ConnectorUtils.GCP_CREDENTIALS_FILE_PATH_CONFIG).addErrorMessage(message);
+      values.get(ConnectorUtils.GCP_CREDENTIALS_JSON_CONFIG).addErrorMessage(message);
+      return;
+    }
+    if (CONFIG_PROVIDER_REFERENCE
+        .matcher((String) credentialsConfigs.get(credentialsConfig))
+        .matches()) {
+      // Only a worker with that config provider can read the credentials.
+      return;
+    }
+    ConnectorCredentialsProvider credentials =
+        ConnectorCredentialsProvider.fromConfig(credentialsConfigs);
+    try {
+      credentials.getCredentials();
+    } catch (IOException | RuntimeException e) {
+      // The exception's message is left out, because it can quote the key.
+      values
+          .get(credentialsConfig)
+          .addErrorMessage(
+              "Could not read a valid Google Cloud key from " + credentialsConfig + ".");
+      return;
+    }
+    if (!SERVICE_ACCOUNT_CONFIGS.contains(credentialsConfig)) {
+      // Keys in the other settings can make the client fetch a token from a URL, file or program
+      // that they name, which validation does not do. Service account keys in these settings sign
+      // their own tokens.
+      return;
+    }
+    ConfigValue project = values.get(ConnectorUtils.CPS_PROJECT_CONFIG);
+    ConfigValue topic = values.get(ConnectorUtils.CPS_TOPIC_CONFIG);
+    ConfigValue endpoint = values.get(ConnectorUtils.CPS_ENDPOINT);
+    if (!project.errorMessages().isEmpty()
+        || !topic.errorMessages().isEmpty()
+        || !endpoint.errorMessages().isEmpty()) {
+      return;
+    }
+    String topicName = ProjectTopicName.format((String) project.value(), (String) topic.value());
+    ConfigValue credentialsValue = values.get(credentialsConfig);
+    String cannotCheck =
+        "Could not check whether the credentials can publish to " + topicName + ": ";
+    try {
+      if (!canPublish((String) endpoint.value(), credentials, topicName)) {
+        topic.addErrorMessage(
+            "The credentials cannot publish to "
+                + topicName
+                + ": the topic does not exist, or they lack the "
+                + PUBLISH_PERMISSION
+                + " permission, which the roles/pubsub.publisher role grants.");
+      }
+    } catch (ExecutionException | RuntimeException e) {
+      Throwable error = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
+      StatusCode.Code code =
+          error instanceof ApiException ? ((ApiException) error).getStatusCode().getCode() : null;
+      if (code == StatusCode.Code.UNAUTHENTICATED) {
+        credentialsValue.addErrorMessage(
+            "Pub/Sub did not accept the credentials. The key may have been deleted or disabled.");
+      } else if (code == StatusCode.Code.NOT_FOUND) {
+        topic.addErrorMessage("Topic " + topicName + " does not exist.");
+      } else if (code == StatusCode.Code.INVALID_ARGUMENT) {
+        // Pub/Sub's answer for a project or topic ID it does not accept, such as one with a space.
+        // The task would get the same answer for every record it publishes.
+        topic.addErrorMessage(
+            "Pub/Sub rejected the project or topic ID in "
+                + topicName
+                + ": "
+                + CloudPubSubSinkTask.describe(error));
+      } else if (code == StatusCode.Code.PERMISSION_DENIED) {
+        // Also returned when the Pub/Sub API is disabled or a VPC Service Controls perimeter
+        // blocks the request.
+        topic.addErrorMessage(
+            "Pub/Sub denied the check whether the credentials can publish to "
+                + topicName
+                + ": "
+                + CloudPubSubSinkTask.describe(error));
+      } else {
+        // A temporary error, such as Pub/Sub being unavailable, says nothing about the
+        // configuration. The task stops if publishing fails.
+        log.warn(
+            cannotCheck + CloudPubSubSinkTask.describe(error) + ". Accepting the configuration.");
+      }
+    } catch (TimeoutException e) {
+      log.warn(
+          cannotCheck
+              + "Pub/Sub at "
+              + endpoint.value()
+              + " did not answer within "
+              + PERMISSION_CHECK_TIMEOUT_MS / 1000
+              + " seconds. Accepting the configuration.");
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      log.warn(cannotCheck + "the check was interrupted. Accepting the configuration.");
+    } catch (IOException e) {
+      // The credentials were read above, so this comes from setting up the Pub/Sub client.
+      log.warn(
+          cannotCheck
+              + "the Pub/Sub client could not be created: "
+              + CloudPubSubSinkTask.describe(e)
+              + ". Accepting the configuration.");
+    }
+  }
+
+  /**
+   * Asks Pub/Sub whether the credentials have the publish permission on the topic. Tests override
+   * it in place of Pub/Sub.
+   */
+  @VisibleForTesting
+  boolean canPublish(String endpoint, CredentialsProvider credentials, String topic)
+      throws IOException, ExecutionException, InterruptedException, TimeoutException {
+    TopicAdminSettings settings =
+        TopicAdminSettings.newBuilder()
+            .setEndpoint(endpoint)
+            .setCredentialsProvider(credentials)
+            .build();
+    try (TopicAdminClient client = TopicAdminClient.create(settings)) {
+      // Unlike reading the topic, which roles/pubsub.publisher does not allow, this call needs no
+      // permission of its own.
+      TestIamPermissionsRequest request =
+          TestIamPermissionsRequest.newBuilder()
+              .setResource(topic)
+              .addPermissions(PUBLISH_PERMISSION)
+              .build();
+      return client
+          .testIamPermissionsCallable()
+          .futureCall(request)
+          .get(PERMISSION_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+          .getPermissionsList()
+          .contains(PUBLISH_PERMISSION);
+    }
   }
 
   @Override
