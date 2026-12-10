@@ -169,10 +169,19 @@ public class CloudPubSubSinkConnectorTest {
   public void testValidateChecksPublishPermission() {
     props.put(ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG, SA_KEY);
     Config config = connector.validate(props);
+    // No endpoint is set, so the check uses the client's default endpoint, as the task does.
+    assertEquals(Collections.singletonList(" " + TOPIC_NAME), checkedTopics);
+    assertEquals(Collections.emptyList(), allErrors(config));
+  }
+
+  @Test
+  public void testValidateChecksPublishPermissionAtConfiguredEndpoint() {
+    props.put(ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG, SA_KEY);
+    props.put(ConnectorUtils.CPS_ENDPOINT, ConnectorUtils.CPS_DEFAULT_ENDPOINT);
+    connector.validate(props);
     assertEquals(
         Collections.singletonList(ConnectorUtils.CPS_DEFAULT_ENDPOINT + " " + TOPIC_NAME),
         checkedTopics);
-    assertEquals(Collections.emptyList(), allErrors(config));
   }
 
   /** Tests that the key settings are passwords, which Connect masks. */

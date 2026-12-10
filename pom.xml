@@ -402,6 +402,7 @@
                 <testExclude>com/google/pubsub/kafka/source/**</testExclude>
                 <testExclude>com/google/pubsublite/**</testExclude>
                 <testExclude>it/**</testExclude>
+                <testExclude>com/google/pubsub/kafka/common/ServiceLoaderManifestTest.java</testExclude>
               </testExcludes>
             </configuration>
           </plugin>
@@ -425,6 +426,17 @@
                       <exclude>org.xerial.snappy:snappy-java</exclude>
                     </excludes>
                   </artifactSet>
+                  <!-- The service files list the source and Pub/Sub Lite connectors, which this jar
+                       leaves out. Kafka Connect also finds the sink connector without them. -->
+                  <filters combine.children="append">
+                    <filter>
+                      <artifact>${project.groupId}:${project.artifactId}</artifact>
+                      <excludes>
+                        <exclude>META-INF/services/org.apache.kafka.connect.sink.SinkConnector</exclude>
+                        <exclude>META-INF/services/org.apache.kafka.connect.source.SourceConnector</exclude>
+                      </excludes>
+                    </filter>
+                  </filters>
                 </configuration>
               </execution>
             </executions>

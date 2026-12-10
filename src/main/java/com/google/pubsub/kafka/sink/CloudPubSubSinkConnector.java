@@ -569,7 +569,7 @@ public class CloudPubSubSinkConnector extends SinkConnector {
       log.warn(
           cannotCheck
               + "Pub/Sub at "
-              + endpoint.value()
+              + (((String) endpoint.value()).isEmpty() ? "the default endpoint" : endpoint.value())
               + " did not answer within "
               + PERMISSION_CHECK_TIMEOUT_MS / 1000
               + " seconds. Accepting the configuration.");
@@ -593,12 +593,13 @@ public class CloudPubSubSinkConnector extends SinkConnector {
   @VisibleForTesting
   boolean canPublish(String endpoint, CredentialsProvider credentials, String topic)
       throws IOException, ExecutionException, InterruptedException, TimeoutException {
-    TopicAdminSettings settings =
-        TopicAdminSettings.newBuilder()
-            .setEndpoint(endpoint)
-            .setCredentialsProvider(credentials)
-            .build();
-    try (TopicAdminClient client = TopicAdminClient.create(settings)) {
+    TopicAdminSettings.Builder settings =
+        TopicAdminSettings.newBuilder().setCredentialsProvider(credentials);
+    // An empty endpoint leaves the client's default, as the task does.
+    if (!endpoint.isEmpty()) {
+      settings.setEndpoint(endpoint);
+    }
+    try (TopicAdminClient client = TopicAdminClient.create(settings.build())) {
       // Unlike reading the topic, which roles/pubsub.publisher does not allow, this call needs no
       // permission of its own.
       TestIamPermissionsRequest request =
