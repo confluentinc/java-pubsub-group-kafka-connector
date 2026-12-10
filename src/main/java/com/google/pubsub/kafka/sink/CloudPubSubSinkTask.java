@@ -954,7 +954,10 @@ public class CloudPubSubSinkTask extends SinkTask {
                   .setChannelConfigurator(channel -> channel.usePlaintext())
                   .build());
     } else {
-      builder.setCredentialsProvider(gcpCredentialsProvider).setEndpoint(endpoint);
+      builder.setCredentialsProvider(gcpCredentialsProvider);
+      if (!endpoint.isEmpty()) {
+        builder.setEndpoint(endpoint);
+      }
     }
     if (orderingKeySource != OrderingKeySource.NONE) {
       builder.setEnableMessageOrdering(true);
