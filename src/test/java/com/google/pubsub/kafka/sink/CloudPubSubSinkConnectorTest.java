@@ -22,6 +22,9 @@ import com.google.api.gax.core.CredentialsProvider;
 import com.google.api.gax.grpc.GrpcStatusCode;
 import com.google.api.gax.rpc.ApiException;
 import com.google.api.gax.rpc.ApiExceptionFactory;
+import com.google.auth.Credentials;
+import com.google.auth.oauth2.AccessToken;
+import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.pubsub.kafka.common.ConnectorCredentialsProvider;
 import com.google.pubsub.kafka.common.ConnectorUtils;
@@ -39,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
+import org.apache.kafka.common.Configurable;
 import org.apache.kafka.common.config.Config;
 import org.apache.kafka.common.config.ConfigDef.Type;
 import org.apache.kafka.common.config.ConfigException;
@@ -281,8 +285,11 @@ public class CloudPubSubSinkConnectorTest {
     withEmulator.put(ConnectorUtils.CPS_USE_EMULATOR, "true");
     Map<String, String> withLegacyKey = new HashMap<>(props);
     withLegacyKey.put(ConnectorUtils.GCP_CREDENTIALS_JSON_CONFIG, USER_KEY);
+    Map<String, String> withProviderClass = new HashMap<>(props);
+    withProviderClass.put(
+        ConnectorUtils.GCP_CREDENTIALS_PROVIDER_CLASS_CONFIG, StubCredentials.class.getName());
     for (Map<String, String> config :
-        Arrays.asList(withoutCredentials, withEmulator, withLegacyKey)) {
+        Arrays.asList(withoutCredentials, withEmulator, withLegacyKey, withProviderClass)) {
       config.put(ConnectorUtils.CPS_TOPIC_CONFIG, TOPIC_NAME);
       assertEquals(
           config.toString(),
@@ -463,6 +470,77 @@ public class CloudPubSubSinkConnectorTest {
   private static ApiException apiError(Status.Code code) {
     return ApiExceptionFactory.createException(
         new Exception(code + " from Pub/Sub"), GrpcStatusCode.of(code), false);
+  }
+
+  @Test
+  public void testValidateAcceptsCredentialsProviderClassWithoutCheckingPermission() {
+    props.put(
+        ConnectorUtils.GCP_CREDENTIALS_PROVIDER_CLASS_CONFIG, StubCredentials.class.getName());
+    assertEquals(Collections.emptyList(), allErrors(connector.validate(props)));
+    assertTrue(checkedTopics.isEmpty());
+  }
+
+  @Test
+  public void testValidateRejectsMissingCredentialsProviderClass() {
+    props.put(ConnectorUtils.GCP_CREDENTIALS_PROVIDER_CLASS_CONFIG, "com.example.Missing");
+    List<String> errors =
+        errorsFor(connector.validate(props), ConnectorUtils.GCP_CREDENTIALS_PROVIDER_CLASS_CONFIG);
+    assertEquals(1, errors.size());
+    assertTrue(errors.get(0), errors.get(0).contains("could not be loaded"));
+    assertTrue(checkedTopics.isEmpty());
+  }
+
+  @Test
+  public void testValidateRejectsCredentialsProviderClassOfWrongType() {
+    props.put(ConnectorUtils.GCP_CREDENTIALS_PROVIDER_CLASS_CONFIG, String.class.getName());
+    List<String> errors =
+        errorsFor(connector.validate(props), ConnectorUtils.GCP_CREDENTIALS_PROVIDER_CLASS_CONFIG);
+    assertEquals(1, errors.size());
+    assertTrue(errors.get(0), errors.get(0).contains("must extend"));
+  }
+
+  @Test
+  public void testCredentialsProviderClassIsConfiguredWithOriginals() throws IOException {
+    props.put(
+        ConnectorUtils.GCP_CREDENTIALS_PROVIDER_CLASS_CONFIG, StubCredentials.class.getName());
+    props.put(ConnectorUtils.GCP_SA_CREDENTIALS_JSON_CONFIG, USER_KEY);
+    props.put("customer.gcp.service.account", "customer@example.iam.gserviceaccount.com");
+    Map<String, Object> parsed = connector.config().parse(props);
+
+    Credentials credentials =
+        ConnectorCredentialsProvider.fromConfig(parsed, props).getCredentials();
+
+    assertTrue(credentials instanceof StubCredentials);
+    assertEquals(
+        "customer@example.iam.gserviceaccount.com",
+        ((StubCredentials) credentials).configs.get("customer.gcp.service.account"));
+  }
+
+  @Test
+  public void testCredentialsProviderClassCanBeCredentialsProvider() throws IOException {
+    Map<String, Object> config = new HashMap<>();
+    config.put(ConnectorUtils.GCP_CREDENTIALS_PROVIDER_CLASS_CONFIG, StubProvider.class.getName());
+
+    Credentials credentials = ConnectorCredentialsProvider.fromConfig(config).getCredentials();
+
+    assertTrue(credentials instanceof GoogleCredentials);
+    assertEquals("stub-token", ((GoogleCredentials) credentials).getAccessToken().getTokenValue());
+  }
+
+  public static class StubCredentials extends GoogleCredentials implements Configurable {
+    Map<String, ?> configs;
+
+    @Override
+    public void configure(Map<String, ?> configs) {
+      this.configs = configs;
+    }
+  }
+
+  public static class StubProvider implements CredentialsProvider {
+    @Override
+    public Credentials getCredentials() {
+      return GoogleCredentials.create(new AccessToken("stub-token", null));
+    }
   }
 
   private static List<String> allErrors(Config config) {
