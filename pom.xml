@@ -3,7 +3,7 @@
     xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/maven-v4_0_0.xsd">
   <modelVersion>4.0.0</modelVersion>
   <artifactId>pubsub-group-kafka-connector</artifactId>
-  <version>1.3.3</version><!-- {x-version-update:pubsub-group-kafka-connector:current} -->
+  <version>1.4.0</version><!-- {x-version-update:pubsub-group-kafka-connector:current} -->
   <packaging>jar</packaging>
   <name>Pub/Sub Group Kafka Connector</name>
   <url>https://github.com/googleapis/java-pubsub-group-kafka-connector</url>
@@ -27,17 +27,24 @@
 
   <dependencyManagement>
     <dependencies>
+      <!-- Override commons-codec to remediate CVE-2026-119078 until
+           google-cloud-shared-dependencies bumps codec.version >= 1.23.0. -->
+      <dependency>
+        <groupId>commons-codec</groupId>
+        <artifactId>commons-codec</artifactId>
+        <version>1.23.0</version>
+      </dependency>
       <dependency>
         <groupId>com.google.cloud</groupId>
         <artifactId>google-cloud-shared-dependencies</artifactId>
-        <version>3.54.1</version>
+        <version>3.73.0</version>
         <type>pom</type>
         <scope>import</scope>
       </dependency>
       <dependency>
         <groupId>com.google.cloud</groupId>
         <artifactId>google-cloud-bom</artifactId>
-        <version>0.253.0</version>
+        <version>0.275.0</version>
         <type>pom</type>
         <scope>import</scope>
       </dependency>
@@ -57,6 +64,21 @@
       <groupId>com.google.cloud</groupId>
       <artifactId>pubsublite-kafka</artifactId>
       <version>1.2.3</version>
+      <exclusions>
+        <!-- Kafka Connect provides the Kafka compression libraries on the worker classpath. -->
+        <exclusion>
+          <groupId>com.github.luben</groupId>
+          <artifactId>zstd-jni</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>org.lz4</groupId>
+          <artifactId>lz4-java</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>org.xerial.snappy</groupId>
+          <artifactId>snappy-java</artifactId>
+        </exclusion>
+      </exclusions>
     </dependency>
     <dependency>
       <groupId>com.google.cloud</groupId>
@@ -65,11 +87,6 @@
     <dependency>
       <groupId>com.google.protobuf</groupId>
       <artifactId>protobuf-java</artifactId>
-    </dependency>
-    <dependency>
-      <groupId>org.apache.kafka</groupId>
-      <artifactId>kafka-clients</artifactId>
-      <version>${kafka.version}</version>
     </dependency>
     <dependency>
       <groupId>com.google.flogger</groupId>
@@ -83,11 +100,6 @@
     <dependency>
       <groupId>com.google.api</groupId>
       <artifactId>gax</artifactId>
-    </dependency>
-    <dependency>
-      <groupId>org.slf4j</groupId>
-      <artifactId>slf4j-api</artifactId>
-      <version>2.0.17</version>
     </dependency>
     <dependency>
       <groupId>com.google.api</groupId>
@@ -141,6 +153,18 @@
       <groupId>org.apache.kafka</groupId>
       <artifactId>connect-json</artifactId>
       <version>${kafka.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.kafka</groupId>
+      <artifactId>kafka-clients</artifactId>
+      <version>${kafka.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>2.0.17</version>
       <scope>provided</scope>
     </dependency>
 
@@ -243,7 +267,7 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-shade-plugin</artifactId>
-        <version>3.5.3</version>
+        <version>3.6.2</version>
         <configuration>
           <createDependencyReducedPom>true</createDependencyReducedPom>
           <filters>
@@ -253,6 +277,7 @@
                 <exclude>META-INF/*.SF</exclude>
                 <exclude>META-INF/*.DSA</exclude>
                 <exclude>META-INF/*.RSA</exclude>
+                <exclude>META-INF/versions/*/module-info.class</exclude>
               </excludes>
             </filter>
           </filters>
@@ -270,6 +295,29 @@
                   </exclude>
                 </excludes>
               </artifactSet>
+              <!-- Relocate dependencies that can collide with the Kafka Connect worker
+                   classpath (e.g., gRPC ServiceLoader/ContextStorageOverride and OpenTelemetry).
+                   Keep com.google.protobuf unrelocated because ConnectorUtils.SCHEMA_NAME and
+                   CloudPubSubSinkTask expose ByteString across converter boundaries. -->
+              <relocations>
+                <relocation>
+                  <pattern>io.grpc</pattern>
+                  <shadedPattern>com.google.pubsub.kafka.shaded.io.grpc</shadedPattern>
+                  <excludes>
+                    <!-- grpc-netty-shaded already shades Netty internally and binds JNI native
+                         symbols (Epoll/BoringSSL) to the io.grpc.netty.shaded.io.netty package. -->
+                    <exclude>io.grpc.netty.shaded.io.netty.**</exclude>
+                  </excludes>
+                </relocation>
+                <relocation>
+                  <pattern>io.opentelemetry</pattern>
+                  <shadedPattern>com.google.pubsub.kafka.shaded.io.opentelemetry</shadedPattern>
+                </relocation>
+                <relocation>
+                  <pattern>com.google.common</pattern>
+                  <shadedPattern>com.google.pubsub.kafka.shaded.com.google.common</shadedPattern>
+                </relocation>
+              </relocations>
               <transformers>
                 <transformer
                     implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
@@ -316,6 +364,18 @@
           </execution>
         </executions>
       </plugin>
+      <!-- Disable inherited clirr-maven-plugin execution from google-cloud-shared-config
+           so Maven does not resolve legacy plexus/classworlds dependencies not in Airlock. -->
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>clirr-maven-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>default</id>
+            <phase>none</phase>
+          </execution>
+        </executions>
+      </plugin>
     </plugins>
   </build>
 
@@ -342,6 +402,7 @@
                 <testExclude>com/google/pubsub/kafka/source/**</testExclude>
                 <testExclude>com/google/pubsublite/**</testExclude>
                 <testExclude>it/**</testExclude>
+                <testExclude>com/google/pubsub/kafka/common/ServiceLoaderManifestTest.java</testExclude>
               </testExcludes>
             </configuration>
           </plugin>
@@ -365,6 +426,17 @@
                       <exclude>org.xerial.snappy:snappy-java</exclude>
                     </excludes>
                   </artifactSet>
+                  <!-- The service files list the source and Pub/Sub Lite connectors, which this jar
+                       leaves out. Kafka Connect also finds the sink connector without them. -->
+                  <filters combine.children="append">
+                    <filter>
+                      <artifact>${project.groupId}:${project.artifactId}</artifact>
+                      <excludes>
+                        <exclude>META-INF/services/org.apache.kafka.connect.sink.SinkConnector</exclude>
+                        <exclude>META-INF/services/org.apache.kafka.connect.source.SourceConnector</exclude>
+                      </excludes>
+                    </filter>
+                  </filters>
                 </configuration>
               </execution>
             </executions>
